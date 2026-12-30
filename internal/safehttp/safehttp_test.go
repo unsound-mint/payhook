@@ -72,14 +72,14 @@ func TestClientRefusesBlockedAddressesAtDial(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
 	defer srv.Close()
 
-	resp, err := NewClient(time.Second, false).Get(srv.URL)
+	resp, err := NewClient(time.Second, 1, false).Get(srv.URL)
 	if err == nil {
 		resp.Body.Close()
 	}
 	if !errors.Is(err, ErrBlocked) {
 		t.Fatalf("got %v, want ErrBlocked", err)
 	}
-	resp, err = NewClient(time.Second, true).Get(srv.URL)
+	resp, err = NewClient(time.Second, 1, true).Get(srv.URL)
 	if err != nil {
 		t.Fatalf("allowPrivate: %v", err)
 	}
@@ -94,7 +94,7 @@ func TestClientDoesNotFollowRedirects(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	resp, err := NewClient(time.Second, true).Get(srv.URL)
+	resp, err := NewClient(time.Second, 1, true).Get(srv.URL)
 	if err != nil {
 		t.Fatal(err)
 	}

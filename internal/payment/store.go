@@ -189,15 +189,11 @@ func (s *Store) ApplyWebhook(ctx context.Context, provider string, ev WebhookEve
 	return outcome, tx.Commit(ctx)
 }
 
-// CallbackURL returns where to notify the merchant about a payment ("" if nowhere).
-func (s *Store) CallbackURL(ctx context.Context, paymentID string) (string, error) {
-	var url *string
-	err := s.pool.QueryRow(ctx, `SELECT callback_url FROM payments WHERE id = $1`, paymentID).Scan(&url)
+// Callback returns the merchant of a payment and where to notify them ("" if nowhere).
+func (s *Store) Callback(ctx context.Context, paymentID string) (merchantID, url string, err error) {
+	err = s.pool.QueryRow(ctx, `SELECT merchant_id, COALESCE(callback_url, '') FROM payments WHERE id = $1`, paymentID).Scan(&merchantID, &url)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return "", ErrNotFound
+		return "", "", ErrNotFound
 	}
-	if err != nil || url == nil {
-		return "", err
-	}
-	return *url, nil
+	return merchantID, url, err
 }
