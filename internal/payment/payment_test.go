@@ -41,6 +41,9 @@ func TestCreateRequestValidate(t *testing.T) {
 		{Amount: 1000, Currency: "KZT"},
 		{MerchantID: "m1", Amount: 0, Currency: "KZT"},
 		{MerchantID: "m1", Amount: 10, Currency: "KZ"},
+		{MerchantID: "m1", Amount: 10, Currency: "€"}, // three bytes, one character
+		{MerchantID: "m1", Amount: 10, Currency: "x9!"},
+		{MerchantID: "m\x00", Amount: 10, Currency: "KZT"},
 	}
 	for _, r := range bad {
 		if r.Validate() == nil {

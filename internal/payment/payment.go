@@ -4,6 +4,8 @@ package payment
 import (
 	"errors"
 	"fmt"
+	"regexp"
+	"strings"
 	"time"
 )
 
@@ -65,13 +67,18 @@ type CreateRequest struct {
 	CallbackURL *string `json:"callback_url,omitempty"`
 }
 
+// Only the shape is checked, not whether the currency exists.
+var currencyRe = regexp.MustCompile(`^[A-Za-z]{3}$`)
+
 func (r CreateRequest) Validate() error {
 	switch {
 	case r.MerchantID == "":
 		return errors.New("merchant_id is required")
+	case strings.ContainsRune(r.MerchantID, 0): // PostgreSQL text can't hold it
+		return errors.New("merchant_id must not contain NUL")
 	case r.Amount <= 0:
 		return errors.New("amount must be positive (minor units)")
-	case len(r.Currency) != 3:
+	case !currencyRe.MatchString(r.Currency):
 		return errors.New("currency must be a 3-letter ISO code")
 	}
 	return nil
