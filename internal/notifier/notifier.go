@@ -6,7 +6,9 @@
 //     them in delivery_attempts; failures on our side (database errors,
 //     shutdown) are retried without using up an attempt,
 //   - parks a message in dead_letters after the last attempt instead of
-//     retrying forever.
+//     retrying forever,
+//   - sends callbacks concurrently, but only a few at a time per merchant, so a
+//     merchant whose server hangs doesn't hold up the others (see lanes).
 //
 // Merchants should still dedupe on the event id: if we crash after a successful
 // callback but before recording it, the callback is sent again.
@@ -21,6 +23,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -45,11 +48,17 @@ var DefaultBackoff = []time.Duration{time.Second, 5 * time.Second, 30 * time.Sec
 const (
 	// handleTimeout bounds one message: a 5s callback plus a few queries.
 	handleTimeout = 10 * time.Second
-	// drainTimeout bounds how long shutdown waits for the message in progress.
+	// drainTimeout bounds how long shutdown waits for the messages in progress.
 	// Anything still unacked after it is redelivered after AckWait.
 	drainTimeout = 12 * time.Second
 	// dbRetryDelay is the redelivery delay after our own (database) failures.
 	dbRetryDelay = time.Second
+	// maxInFlight bounds the messages one worker handles at once.
+	maxInFlight = 256
+	// prefetch is small because AckWait runs from the moment a message is fetched:
+	// one that waited in the buffer for too long would be redelivered to another
+	// worker (a second callback). handle also resets AckWait when it starts.
+	prefetch = 32
 )
 
 type Notifier struct {
@@ -58,6 +67,7 @@ type Notifier struct {
 	client *http.Client
 	secret []byte
 	log    *slog.Logger
+	lanes  *lanes
 
 	allowPrivate bool // see config.AllowPrivateCallbacks
 
@@ -67,7 +77,8 @@ type Notifier struct {
 func New(pool *pgxpool.Pool, store *payment.Store, secret []byte, allowPrivate bool, log *slog.Logger) *Notifier {
 	return &Notifier{
 		pool: pool, store: store, secret: secret, log: log, Backoff: DefaultBackoff,
-		client: safehttp.NewClient(5*time.Second, allowPrivate), allowPrivate: allowPrivate,
+		lanes:  newLanes(time.Now),
+		client: safehttp.NewClient(5*time.Second, perMerchant, allowPrivate), allowPrivate: allowPrivate,
 	}
 }
 
@@ -80,32 +91,55 @@ func (n *Notifier) Run(ctx context.Context, js jetstream.JetStream) error {
 		// The broker's delivery count also grows on our own failures, and with a
 		// broker-side limit a message whose last delivery hit a database error
 		// (or a failed dead-letter insert) would never be redelivered.
-		MaxDeliver:    -1,
+		MaxDeliver: -1,
+		// Unlimited: a message waiting for its next attempt counts as unacked. At
+		// the default limit of 1000 the broker stops delivering altogether, so one
+		// merchant with that many failing callbacks would block everyone.
+		// maxInFlight bounds what a worker holds.
+		MaxAckPending: -1,
 		FilterSubject: broker.Subjects,
 	})
 	if err != nil {
 		return err
 	}
+	slots := make(chan struct{}, maxInFlight)
+	var inFlight sync.WaitGroup
+	payments := newSequence()
 	cc, err := cons.Consume(func(msg jetstream.Msg) {
-		// Detached from ctx: a shutdown signal must not cancel a callback or the
-		// DB write that records it halfway, which would send the callback again.
-		hctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), handleTimeout)
-		defer cancel()
-		n.handle(hctx, msg)
-	},
-		// The handler runs serially, and AckWait runs from the moment a message
-		// is fetched, so prefetching more would let messages time out in the
-		// buffer and be redelivered to another worker (a second callback).
-		// Fetch one at a time; handle also resets AckWait when it starts.
-		jetstream.PullMaxMessages(1))
+		slots <- struct{}{}
+		var ev payment.Event
+		_ = json.Unmarshal(msg.Data(), &ev) // handle deals with malformed messages
+		wait, done := payments.join(ev.PaymentID)
+		inFlight.Go(func() {
+			defer func() { done(); <-slots }()
+			wait()
+			if ctx.Err() != nil {
+				// Shutting down: leave messages not started yet to another worker.
+				settle(n.log, "nak", msg.Nak())
+				return
+			}
+			// Detached from ctx: a shutdown signal must not cancel a callback or the
+			// DB write that records it halfway, which would send the callback again.
+			hctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), handleTimeout)
+			defer cancel()
+			n.handle(hctx, msg)
+		})
+	}, jetstream.PullMaxMessages(prefetch))
 	if err != nil {
 		return err
 	}
 	<-ctx.Done()
-	// Stop fetching and finish the message in progress (and the prefetched one).
+	// Stop fetching and finish the messages in progress. No handler starts after
+	// Closed, so waiting for the group only then doesn't miss one.
 	cc.Drain()
+	drained := make(chan struct{})
+	go func() {
+		<-cc.Closed()
+		inFlight.Wait()
+		close(drained)
+	}()
 	select {
-	case <-cc.Closed():
+	case <-drained:
 	case <-time.After(drainTimeout):
 		n.log.Warn("drain timed out, unacked messages will be redelivered")
 	}
@@ -113,7 +147,7 @@ func (n *Notifier) Run(ctx context.Context, js jetstream.JetStream) error {
 }
 
 func (n *Notifier) handle(ctx context.Context, msg jetstream.Msg) {
-	// Restart AckWait now that processing begins (see PullMaxMessages in Run).
+	// Restart AckWait now that processing begins (see prefetch).
 	settle(n.log, "in_progress", msg.InProgress())
 
 	var ev payment.Event
@@ -151,7 +185,7 @@ func (n *Notifier) handle(ctx context.Context, msg jetstream.Msg) {
 		return
 	}
 
-	url, err := n.store.CallbackURL(ctx, ev.PaymentID)
+	merchant, url, err := n.store.Callback(ctx, ev.PaymentID)
 	if err != nil && !errors.Is(err, payment.ErrNotFound) {
 		n.ourFailure(log, msg, fmt.Errorf("callback lookup: %w", err))
 		return
@@ -168,7 +202,18 @@ func (n *Notifier) handle(ctx context.Context, msg jetstream.Msg) {
 		n.giveUp(ctx, log, msg, ev.ID, fmt.Errorf("callback_url: %w", err))
 		return
 	}
-	if err := n.deliver(ctx, url, msg.Data()); err != nil {
+	start, retryIn, ok := n.lanes.acquire(merchant)
+	if !ok {
+		// Not an attempt: the merchant wasn't called.
+		metrics.Deliveries.WithLabelValues("deferred").Inc()
+		settle(log, "nak", msg.NakWithDelay(retryIn))
+		return
+	}
+	err = func() error {
+		defer n.lanes.release(merchant, start) // also when deliver panics
+		return n.deliver(ctx, url, msg.Data())
+	}()
+	if err != nil {
 		// A blocked address (resolved at dial time) won't change on retry.
 		n.failedAttempt(ctx, log, msg, ev.ID, err, errors.Is(err, safehttp.ErrBlocked))
 		return

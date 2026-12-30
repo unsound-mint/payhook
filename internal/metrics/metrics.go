@@ -39,7 +39,7 @@ var (
 
 	Deliveries = promauto.NewCounterVec(prometheus.CounterOpts{
 		Name: "payhook_notifier_deliveries_total",
-		Help: "Merchant callback attempts by result (ok, retry, dead_letter, duplicate, skipped).",
+		Help: "Handled payment events by result (ok, retry, dead_letter, duplicate, skipped, error, deferred). Deferred: the merchant had no free callback slot; not an attempt.",
 	}, []string{"result"})
 )
 

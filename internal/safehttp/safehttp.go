@@ -88,8 +88,9 @@ func CheckURL(raw string, allowPrivate bool) error {
 // NewClient returns a client for merchant callbacks: no redirects (a 3xx is
 // returned as is, so a redirect can't bypass the address check), no proxy from
 // the environment, and, unless allowPrivate, connections to blocked addresses
-// refused after DNS resolution.
-func NewClient(timeout time.Duration, allowPrivate bool) *http.Client {
+// refused after DNS resolution. idlePerHost connections per host are kept open
+// for reuse; set it to the number of concurrent requests to one host.
+func NewClient(timeout time.Duration, idlePerHost int, allowPrivate bool) *http.Client {
 	dialer := &net.Dialer{Timeout: timeout}
 	if !allowPrivate {
 		dialer.Control = func(_, address string, _ syscall.RawConn) error {
@@ -110,6 +111,7 @@ func NewClient(timeout time.Duration, allowPrivate bool) *http.Client {
 			DialContext:         dialer.DialContext,
 			TLSHandshakeTimeout: timeout,
 			MaxIdleConns:        100,
+			MaxIdleConnsPerHost: idlePerHost,
 			IdleConnTimeout:     90 * time.Second,
 			ForceAttemptHTTP2:   true,
 		},
